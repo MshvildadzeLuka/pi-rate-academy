@@ -27,6 +27,79 @@ const updateQuizStatuses = asyncHandler(async (req, res, next) => {
   next(); // Always call next, even if the updater fails, so the app doesn't hang.
 });
 
+// NOTE: These static routes must be registered BEFORE '/:id', otherwise
+// Express treats e.g. '/bank' as a quiz ID and the request fails.
+// ==========================================
+// Admin/Teacher All Quizzes View Capabilities
+// ==========================================
+
+// @route   GET /api/quizzes/bank
+// @desc    Get all quiz templates for the bank / admin view
+// @access  Private/Teacher,Admin
+router.get('/bank', protect, restrictTo('Teacher', 'Admin'), asyncHandler(async (req, res) => {
+  let query = {};
+  // If role is Admin, fetch ALL templates. If Teacher, only fetch templates they created.
+  if (req.user.role !== 'Admin') {
+    query.creatorId = req.user._id;
+  }
+  
+  const quizBank = await QuizTemplate.find(query)
+    .populate('courseId', 'name')
+    .sort({ createdAt: -1 });
+  
+  res.json({
+    success: true,
+    data: quizBank
+  });
+}));
+
+// @route   GET /api/quizzes/templates/detail/:id
+// @desc    Get a single QuizTemplate by its ID directly for editing/previewing
+// @access  Private/Teacher,Admin
+router.get('/templates/detail/:id', protect, restrictTo('Teacher', 'Admin'), asyncHandler(async (req, res, next) => {
+    const template = await QuizTemplate.findById(req.params.id)
+        .populate('questions')
+        .populate('courseId', 'name');
+        
+    if (!template) {
+        return next(new ErrorResponse('Quiz template not found', 404));
+    }
+    
+    res.json({ success: true, data: template });
+}));
+
+// @route   POST /api/quizzes/templates/:id/preview
+// @desc    Generate a mock StudentQuiz for Teacher to preview the quiz
+// @access  Private/Teacher,Admin
+router.post('/templates/:id/preview', protect, restrictTo('Teacher', 'Admin'), asyncHandler(async (req, res, next) => {
+    const template = await QuizTemplate.findById(req.params.id);
+    if (!template) return next(new ErrorResponse('Template not found', 404));
+    
+    // Create a mock StudentQuiz instance bound to the teacher so they can run through it
+    let studentQuiz = await StudentQuiz.findOne({ templateId: template._id, studentId: req.user._id });
+    
+    if (!studentQuiz) {
+        studentQuiz = await StudentQuiz.create({
+            studentId: req.user._id,
+            courseId: template.courseId[0] || null,
+            templateId: template._id,
+            status: 'active',
+            dueDate: template.endTime,
+            startTime: template.startTime,
+            templatePoints: template.points,
+            templateTitle: template.title
+        });
+    } else {
+        // Reset status if they want to preview again
+        studentQuiz.status = 'active';
+        studentQuiz.submission = undefined;
+        studentQuiz.grade = undefined;
+        await studentQuiz.save();
+    }
+    
+    res.status(200).json({ success: true, data: studentQuiz });
+}));
+
 // @route   GET /api/quizzes/templates/:templateId/analytics
 // @desc    Get analytics for a specific quiz template
 // @access  Private
@@ -42,8 +115,9 @@ router.get('/templates/:templateId/analytics', protect, asyncHandler(async (req,
     }
 
     // Robustness: Authorize user access
-    const userGroupIds = req.user.groups.map(g => g.toString());
-    const templateGroupIds = template.courseId.map(c => c._id.toString());
+    // req.user.groups is populated by `protect`, so use each group's _id.
+    const userGroupIds = (req.user.groups || []).map(g => (g && g._id ? g._id : g).toString());
+    const templateGroupIds = (template.courseId || []).filter(Boolean).map(c => (c._id || c).toString());
     const hasAccess = userGroupIds.some(userGroupId => templateGroupIds.includes(userGroupId));
     
     if (req.user.role !== 'Admin' && !hasAccess) {
@@ -52,7 +126,7 @@ router.get('/templates/:templateId/analytics', protect, asyncHandler(async (req,
 
     const studentQuizzes = await StudentQuiz.find({ templateId });
 
-    if (studentQuizzes.length === 0) {
+    if (studentQuizzes.length === 0 || !studentQuizzes[0].templatePoints) {
         return res.json({ success: true, data: { classAveragePercentage: 0 } });
     }
 
@@ -68,7 +142,8 @@ router.get('/templates/:templateId/analytics', protect, asyncHandler(async (req,
     });
 
     const maxTotalScore = totalPossiblePoints * submissionCount;
-    const classAveragePercentage = maxTotalScore > 0 ? (totalScores / maxTotalScore) * 100 : 0;
+    // Clamp: grades given before the quiz's points were reduced can exceed the new total.
+    const classAveragePercentage = maxTotalScore > 0 ? Math.min(100, (totalScores / maxTotalScore) * 100) : 0;
 
     res.json({ success: true, data: { classAveragePercentage: classAveragePercentage.toFixed(0) } });
 }));
@@ -154,14 +229,17 @@ router.get('/teacher/:groupId', protect, restrictTo('Teacher', 'Admin'), updateQ
     query.status = { $in: status.split(',') };
   }
   
-  const studentQuizzes = await StudentQuiz.find(query)
-    .populate('studentId', 'firstName lastName email')
+  const allStudentQuizzes = await StudentQuiz.find(query)
+    .populate('studentId', 'firstName lastName email role')
     .populate({
       path: 'templateId',
-      select: 'title description points'
+      select: 'title description points allowRetakes isProtected timeLimit startTime endTime'
     })
     .sort({ dueDate: -1 });
-    
+
+  // Hide teachers'/admins' own "Preview as Student" copies from the class list.
+  const studentQuizzes = allStudentQuizzes.filter(sq => !(sq.studentId && ['Teacher', 'Admin'].includes(sq.studentId.role)));
+
   res.json({
     success: true,
     data: studentQuizzes
@@ -230,78 +308,131 @@ router.get('/:id', protect, asyncHandler(async (req, res, next) => {
 }));
 
 // @route   PUT /api/quizzes/:id
-// @desc    Update a quiz template
+// @desc    Update a quiz template (settings + questions)
 // @access  Private/Teacher,Admin
+//
+// Questions that already exist (sent with their `_id`) are updated in place so
+// that students' past attempts and answer reviews keep pointing at them.
+// New questions are created. Questions removed from the quiz are only
+// unlinked from it, never deleted, so no historical data is lost.
 router.put('/:id', protect, restrictTo('Teacher', 'Admin'), checkOwnership('quizTemplate', 'creatorId'), asyncHandler(async (req, res, next) => {
   if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
     return next(new ErrorResponse('Invalid quiz ID format', 400));
   }
-  
+
+  const { questions } = req.body;
+  if (questions !== undefined && (!Array.isArray(questions) || questions.length === 0)) {
+    return next(new ErrorResponse('A quiz must have at least one question.', 400));
+  }
+
   const session = await mongoose.startSession();
   try {
     session.startTransaction();
 
-    const { questions, ...updateData } = req.body;
     const template = await QuizTemplate.findById(req.params.id).session(session);
     if (!template) {
       throw new ErrorResponse('Quiz template not found', 404);
     }
 
-    // Assign basic fields from the request body
-    Object.assign(template, updateData);
+    // Only copy fields that are part of the template (never _id, creatorId, etc.)
+    const editableFields = ['title', 'description', 'timeLimit', 'isProtected', 'allowRetakes', 'retakePolicy', 'shuffleQuestions', 'shuffleOptions'];
+    editableFields.forEach(field => {
+      if (req.body[field] !== undefined) template[field] = req.body[field];
+    });
+    if (req.body.timeLimit === null || req.body.timeLimit === '') template.timeLimit = undefined;
 
-    // Explicitly handle fields that need transformation
-    if (updateData.groupId) {
-        template.courseId = [updateData.groupId];
+    if (req.body.groupId && mongoose.Types.ObjectId.isValid(req.body.groupId)) {
+      template.courseId = [req.body.groupId];
     }
-    if (updateData.startTime) {
-        template.startTime = new Date(updateData.startTime);
-    }
-    if (updateData.endTime) {
-        template.endTime = new Date(updateData.endTime);
+    if (req.body.startTime) template.startTime = new Date(req.body.startTime);
+    if (req.body.endTime) template.endTime = new Date(req.body.endTime);
+    if (template.endTime <= template.startTime) {
+      throw new ErrorResponse('End time must be after start time.', 400);
     }
 
-    // If new questions are provided, replace the old ones
-    if (questions && Array.isArray(questions)) {
-      await Question.deleteMany({ _id: { $in: template.questions } }, { session });
-      const newQuestions = await Question.insertMany(
-        questions.map(q => ({ ...q, createdBy: req.user._id })),
-        { session }
-      );
-      template.questions = newQuestions.map(q => q._id);
+    if (Array.isArray(questions)) {
+      const currentIds = new Set(template.questions.map(id => id.toString()));
+      const finalIds = [];
+
+      for (const q of questions) {
+        const questionData = {
+          text: q.text,
+          options: (q.options || []).map(o => ({ text: o.text, isCorrect: !!o.isCorrect, explanation: o.explanation })),
+          points: Number(q.points) >= 0 ? Number(q.points) : 1,
+          solution: q.solution || '',
+          imageUrl: q.imageUrl || undefined,
+          imagePublicId: q.imagePublicId || undefined,
+          type: q.type || 'multiple-choice'
+        };
+
+        const existingId = q._id && mongoose.Types.ObjectId.isValid(q._id) && currentIds.has(q._id.toString()) ? q._id.toString() : null;
+
+        if (existingId) {
+          const existing = await Question.findById(existingId).session(session);
+          if (existing) {
+            existing.set(questionData);
+            await existing.save({ session });
+            finalIds.push(existing._id);
+            continue;
+          }
+        }
+
+        const [created] = await Question.create([{ ...questionData, createdBy: req.user._id }], { session });
+        finalIds.push(created._id);
+      }
+
+      template.questions = finalIds;
     }
-    
+
     // Recalculate total points based on the final set of questions
-    const questionDocs = await Question.find({ '_id': { $in: template.questions } }).session(session);
+    const questionDocs = await Question.find({ _id: { $in: template.questions } }).session(session);
     template.points = questionDocs.reduce((sum, q) => sum + (q.points || 0), 0);
-    
+
     const updatedTemplate = await template.save({ session });
 
     // Propagate changes to all assigned student quizzes
     await StudentQuiz.updateMany(
       { templateId: updatedTemplate._id },
-      { $set: { 
-          templatePoints: updatedTemplate.points, 
+      { $set: {
+          templatePoints: updatedTemplate.points,
           dueDate: updatedTemplate.endTime,
           templateTitle: updatedTemplate.title,
           startTime: updatedTemplate.startTime
-        } 
+        }
       },
       { session }
     );
-    
+
     await session.commitTransaction();
 
-    // Populate the response with the latest data for the frontend
+    // Make sure every student currently in the quiz's group(s) has the quiz
+    // (e.g. students who joined the group after the quiz was created).
+    for (const groupId of updatedTemplate.courseId) {
+      const group = await Group.findById(groupId).populate('users', 'role');
+      if (!group) continue;
+      const studentIds = group.users.filter(u => u && u.role === 'Student').map(u => u._id);
+      if (studentIds.length === 0) continue;
+      const existing = await StudentQuiz.find({ templateId: updatedTemplate._id, studentId: { $in: studentIds } }).select('studentId');
+      const have = new Set(existing.map(sq => sq.studentId.toString()));
+      const missing = studentIds.filter(id => !have.has(id.toString()));
+      if (missing.length > 0) {
+        await StudentQuiz.createStudentQuizzes(updatedTemplate, missing, groupId);
+      }
+    }
+
+    // Refresh statuses (e.g. a past-due quiz becomes active again if the deadline was extended)
+    const affected = await StudentQuiz.find({ templateId: updatedTemplate._id, status: { $in: ['upcoming', 'active', 'past-due'] } });
+    await Promise.all(affected.map(sq => sq.save().catch(err => console.error('Status refresh failed:', err.message))));
+
     await updatedTemplate.populate([
         { path: 'questions' },
         { path: 'courseId', select: 'name' }
     ]);
-    
+
     res.json({ success: true, data: updatedTemplate });
 
   } catch (error) {
-    await session.abortTransaction();
+    if (session.inTransaction()) await session.abortTransaction();
     next(error);
   } finally {
     session.endSession();
@@ -360,7 +491,9 @@ router.post('/:id/start', protect, asyncHandler(async (req, res, next) => {
     return next(new ErrorResponse('Not authorized to take this quiz', 403));
   }
   
-  if (!studentQuiz.canStart()) {
+  // Teachers/Admins previewing their own copy may start it at any time.
+  const isStaffPreview = ['Teacher', 'Admin'].includes(req.user.role);
+  if (!isStaffPreview && !studentQuiz.canStart()) {
     return next(new ErrorResponse('Cannot start quiz at this time.', 400));
   }
   
@@ -493,34 +626,59 @@ router.post('/attempt/:attemptId/submit', protect, asyncHandler(async (req, res,
       attempt.timeTaken = (attempt.endTime - attempt.startTime) / 1000;
       
       await attempt.autoGrade(); // This calculates and sets attempt.score
-      
+
       const studentQuiz = await StudentQuiz.findById(attempt.studentQuiz).session(session);
       if (!studentQuiz) throw new ErrorResponse('Associated student quiz not found', 404);
+
+      await attempt.save({ session });
+
+      // Work out the quiz grade according to the template's retake policy
+      // (highest / latest / average of all finished attempts).
+      const template = await QuizTemplate.findById(attempt.template._id || attempt.template).select('title retakePolicy').session(session);
+      const finishedAttempts = await QuizAttempt.find({
+        studentQuiz: studentQuiz._id,
+        status: { $in: ['submitted', 'graded', 'completed'] }
+      }).select('score').session(session);
+      const scores = finishedAttempts.map(a => a.score || 0);
+      const policy = (template && template.retakePolicy) || 'highest';
+      let finalScore = attempt.score;
+      if (scores.length > 1) {
+        if (policy === 'highest') finalScore = Math.max(...scores);
+        else if (policy === 'average') finalScore = Math.round((scores.reduce((a, b) => a + b, 0) / scores.length) * 100) / 100;
+      }
 
       studentQuiz.submission = {
         answers: attempt.answers,
         submittedAt: attempt.endTime,
         isLate: attempt.endTime > studentQuiz.dueDate
       };
-      studentQuiz.grade = { score: attempt.score };
+      studentQuiz.grade = { score: finalScore };
       studentQuiz.lastAttemptId = attempt._id;
       // The pre-save hook will set the status to 'graded' or 'completed'
 
-      await attempt.save({ session });
       await studentQuiz.save({ session });
 
+      // Keep exactly one points entry per quiz: drop entries of earlier
+      // attempts of this same quiz and record the current final score.
+      const otherAttemptIds = finishedAttempts.map(a => a._id).filter(id => !id.equals(attempt._id));
+      if (otherAttemptIds.length > 0) {
+        await PointsLedger.deleteMany({ sourceId: { $in: otherAttemptIds }, sourceType: 'quiz' }).session(session);
+      }
+      const pointsPossible = studentQuiz.templatePoints || 0;
       await PointsLedger.findOneAndUpdate(
         { sourceId: attempt._id, sourceType: 'quiz' },
         {
           studentId: attempt.student,
           courseId: studentQuiz.courseId,
-          pointsEarned: attempt.score,
-          pointsPossible: studentQuiz.templatePoints,
+          sourceTitle: (template && template.title) || studentQuiz.templateTitle || 'Quiz',
+          pointsEarned: finalScore,
+          pointsPossible,
+          percentage: pointsPossible > 0 ? Math.min(100, (finalScore / pointsPossible) * 100) : 0,
           awardedAt: new Date()
         },
         { upsert: true, new: true, session }
       );
-      
+
       await session.commitTransaction();
       session.endSession();
       
@@ -598,7 +756,8 @@ router.get('/:id/analytics', protect, restrictTo('Teacher', 'Admin'), checkOwner
   let totalStudents = 0;
   // Count students across all groups associated with this quiz
   template.courseId.forEach(group => {
-    totalStudents += group.users.filter(u => u.role === 'Student').length;
+    if (!group || !Array.isArray(group.users)) return; // group may have been deleted
+    totalStudents += group.users.filter(u => u && u.role === 'Student').length;
   });
   
   const attemptedCount = studentQuizzes.filter(sq => sq.status !== 'not-started').length;
@@ -786,7 +945,7 @@ router.post('/:id/request-retake', protect, restrictTo('Student'), asyncHandler(
     return next(new ErrorResponse('Invalid quiz ID', 400));
   }
   
-  const studentQuiz = await StudentQuiz.findById(id);
+  const studentQuiz = await StudentQuiz.findById(id).populate('templateId', 'allowRetakes');
   
   if (!studentQuiz) {
     return next(new ErrorResponse('Quiz not found', 404));
@@ -902,8 +1061,13 @@ router.post('/:id/duplicate', protect, restrictTo('Teacher', 'Admin'), asyncHand
     if (!originalTemplate) throw new ErrorResponse('Quiz not found', 404);
 
     const newQuestionsData = originalTemplate.questions.map(q => {
-      const qObj = q.toObject();
+      // Plain copy without virtuals: the `id` virtual would otherwise copy the
+      // original _id and the insert fails with a duplicate key error.
+      const qObj = q.toObject({ virtuals: false });
       delete qObj._id;
+      delete qObj.id;
+      delete qObj.__v;
+      (qObj.options || []).forEach(o => { delete o._id; });
       delete qObj.createdAt;
       delete qObj.updatedAt;
       qObj.createdBy = req.user._id;
@@ -951,121 +1115,43 @@ router.post('/:id/duplicate', protect, restrictTo('Teacher', 'Admin'), asyncHand
 }));
 
 // @route   POST /api/quizzes/:id/retake
-// @desc    Clear previous attempt and restart quiz
-// @access  Private/Student
-router.post('/:id/retake', protect, restrictTo('Student'), asyncHandler(async (req, res, next) => {
+// @desc    Reset a finished quiz so it can be taken again.
+//          Previous attempts are kept (for history and the retake policy);
+//          the grade shown is updated when the new attempt is submitted.
+// @access  Private (the student who owns it; Teacher/Admin for their own preview copy)
+router.post('/:id/retake', protect, asyncHandler(async (req, res, next) => {
   if (!mongoose.Types.ObjectId.isValid(req.params.id)) return next(new ErrorResponse('Invalid student quiz ID', 400));
 
-  const session = await mongoose.startSession();
-  try {
-    session.startTransaction();
+  const studentQuiz = await StudentQuiz.findById(req.params.id).populate('templateId');
+  if (!studentQuiz) return next(new ErrorResponse('Quiz assignment not found', 404));
 
-    const studentQuiz = await StudentQuiz.findById(req.params.id).populate('templateId').session(session);
-    if (!studentQuiz) throw new ErrorResponse('Quiz assignment not found', 404);
-
-    if (studentQuiz.studentId.toString() !== req.user._id.toString()) {
-      throw new ErrorResponse('Not authorized', 403);
-    }
-
-    if (!studentQuiz.templateId.allowRetakes) {
-      throw new ErrorResponse('Retakes are not allowed for this quiz', 400);
-    }
-
-    const oldAttempts = await QuizAttempt.find({ studentQuiz: studentQuiz._id }).session(session);
-    const oldAttemptIds = oldAttempts.map(attempt => attempt._id);
-
-    if (oldAttemptIds.length > 0) {
-      await PointsLedger.deleteMany({ sourceId: { $in: oldAttemptIds }, sourceType: 'quiz' }).session(session);
-    }
-
-    // Reset StudentQuiz completely back to active
-    studentQuiz.status = 'active'; 
-    studentQuiz.grade = undefined;
-    studentQuiz.submission = undefined;
-    studentQuiz.lastAttemptId = undefined;
-
-    await studentQuiz.save({ session });
-    await session.commitTransaction();
-    
-    res.status(200).json({ success: true, message: 'Quiz reset successfully.', data: studentQuiz });
-
-  } catch (error) {
-    await session.abortTransaction();
-    next(error);
-  } finally {
-    session.endSession();
+  if (studentQuiz.studentId.toString() !== req.user._id.toString()) {
+    return next(new ErrorResponse('Not authorized', 403));
   }
-}));
 
-// ==========================================
-// Admin/Teacher All Quizzes View Capabilities
-// ==========================================
-
-// @route   GET /api/quizzes/bank
-// @desc    Get all quiz templates for the bank / admin view
-// @access  Private/Teacher,Admin
-router.get('/bank', protect, restrictTo('Teacher', 'Admin'), asyncHandler(async (req, res) => {
-  let query = {};
-  // If role is Admin, fetch ALL templates. If Teacher, only fetch templates they created.
-  if (req.user.role !== 'Admin') {
-    query.creatorId = req.user._id;
+  const isStaff = ['Teacher', 'Admin'].includes(req.user.role);
+  if (!studentQuiz.templateId) {
+    return next(new ErrorResponse('This quiz no longer exists', 404));
   }
-  
-  const quizBank = await QuizTemplate.find(query)
-    .populate('courseId', 'name')
-    .sort({ createdAt: -1 });
-  
-  res.json({
-    success: true,
-    data: quizBank
-  });
-}));
+  if (!isStaff && !studentQuiz.templateId.allowRetakes) {
+    return next(new ErrorResponse('Retakes are not allowed for this quiz', 400));
+  }
 
-// @route   GET /api/quizzes/templates/detail/:id
-// @desc    Get a single QuizTemplate by its ID directly for editing/previewing
-// @access  Private/Teacher,Admin
-router.get('/templates/detail/:id', protect, restrictTo('Teacher', 'Admin'), asyncHandler(async (req, res, next) => {
-    const template = await QuizTemplate.findById(req.params.id)
-        .populate('questions')
-        .populate('courseId', 'name');
-        
-    if (!template) {
-        return next(new ErrorResponse('Quiz template not found', 404));
-    }
-    
-    res.json({ success: true, data: template });
-}));
+  // Close any attempt that was left open so a fresh one can start.
+  await QuizAttempt.updateMany(
+    { studentQuiz: studentQuiz._id, status: 'in-progress' },
+    { $set: { status: 'abandoned', endTime: new Date() } }
+  );
 
-// @route   POST /api/quizzes/templates/:id/preview
-// @desc    Generate a mock StudentQuiz for Teacher to preview the quiz
-// @access  Private/Teacher,Admin
-router.post('/templates/:id/preview', protect, restrictTo('Teacher', 'Admin'), asyncHandler(async (req, res, next) => {
-    const template = await QuizTemplate.findById(req.params.id);
-    if (!template) return next(new ErrorResponse('Template not found', 404));
-    
-    // Create a mock StudentQuiz instance bound to the teacher so they can run through it
-    let studentQuiz = await StudentQuiz.findOne({ templateId: template._id, studentId: req.user._id });
-    
-    if (!studentQuiz) {
-        studentQuiz = await StudentQuiz.create({
-            studentId: req.user._id,
-            courseId: template.courseId[0] || null,
-            templateId: template._id,
-            status: 'active',
-            dueDate: template.endTime,
-            startTime: template.startTime,
-            templatePoints: template.points,
-            templateTitle: template.title
-        });
-    } else {
-        // Reset status if they want to preview again
-        studentQuiz.status = 'active';
-        studentQuiz.submission = undefined;
-        studentQuiz.grade = undefined;
-        await studentQuiz.save();
-    }
-    
-    res.status(200).json({ success: true, data: studentQuiz });
+  // Reset the StudentQuiz back to an open state. The pre-validate hook
+  // recalculates the status (active, or past-due if the deadline passed).
+  studentQuiz.status = 'active';
+  studentQuiz.set('grade', undefined);
+  studentQuiz.set('submission', undefined);
+  studentQuiz.lastAttemptId = undefined;
+  await studentQuiz.save();
+
+  res.status(200).json({ success: true, message: 'Quiz reset successfully.', data: studentQuiz });
 }));
 
 module.exports = router;

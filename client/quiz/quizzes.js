@@ -236,6 +236,8 @@ const utils = {
                 }
                 if (!question.options || question.options.length < 2) {
                     errors.push(`Question #${index + 1} must have at least two answer options.`);
+                } else if (question.options.some(opt => !opt.text || !String(opt.text).trim())) {
+                    errors.push(`Question #${index + 1} has an empty answer option. Fill it in or delete it.`);
                 } else if (!question.options.some(opt => opt.isCorrect)) {
                     errors.push(`Question #${index + 1} must have one correct answer selected.`);
                 }
@@ -813,7 +815,7 @@ const uiRenderer = {
             
             const title = quiz.templateTitle || (quiz.templateId && quiz.templateId.title) || 'Untitled Quiz';
             const id = quiz._id;
-            const status = quiz.status; 
+            const status = quiz.status || 'upcoming';
             const statusClass = status.toLowerCase().replace(/\s+/g, '-');
             
             // This logic correctly displays the score for completed/graded quizzes
@@ -829,7 +831,8 @@ const uiRenderer = {
                     <div class="quiz-item-info">
                         <span class="quiz-item-title">${utils.escapeHTML(title)}</span>
                         <span class="quiz-item-meta">Due: ${utils.formatDate(quiz.dueDate)}</span>
-                        ${isTeacher ? `<span class="quiz-item-meta">Student: ${utils.escapeHTML(quiz.studentId.firstName)} ${utils.escapeHTML(quiz.studentId.lastName)}</span>` : ''}
+                        ${isTeacher && quiz.studentId ? `<span class="quiz-item-meta">Student: ${utils.escapeHTML(quiz.studentId.firstName)} ${utils.escapeHTML(quiz.studentId.lastName)}</span>` : ''}
+                        ${isTeacher && quiz.isTemplateView ? `<span class="quiz-item-meta">Group: ${utils.escapeHTML((quiz.templateId?.courseId || []).filter(Boolean).map(c => c.name || '').join(', ') || '—')}</span>` : ''}
                     </div>
                     ${statusDisplay}
                 </div>
@@ -975,16 +978,20 @@ const uiRenderer = {
                     </div>
                 </div>
                 <div class="results-actions">
-                    ${(quiz.templateId?.allowRetakes) ? `<button class="btn btn-warning" data-action="${QUIZ_ACTIONS.RETAKE_QUIZ}" data-quiz-id="${quiz._id}" style="margin-right:10px;"><i class="fas fa-redo"></i> Retake Quiz</button>` : ''}
+                    ${(quiz.templateId?.allowRetakes && (quiz.studentId?._id || quiz.studentId) && String(quiz.studentId?._id || quiz.studentId) === String(state.currentUser._id)) ? `<button class="btn btn-warning" data-action="${QUIZ_ACTIONS.RETAKE_QUIZ}" data-quiz-id="${quiz._id}" style="margin-right:10px;"><i class="fas fa-redo"></i> Retake Quiz</button>` : ''}
                     ${quiz.lastAttemptId ? `<button class="btn btn-primary" data-action="${QUIZ_ACTIONS.REVIEW_QUIZ}" data-attempt-id="${quiz.lastAttemptId}">Review Answers</button>` : ''}
                 </div>
             </div>
         `;
         
-        const analytics = await apiService.fetchQuizAnalytics(quiz.templateId._id);
+        // Class average comes from the endpoint that students are allowed to use.
         const analyticsElement = document.getElementById(uniqueAnalyticsId);
-        if (analyticsElement) {
-            analyticsElement.textContent = `${analytics.classAveragePercentage}%`;
+        try {
+            const response = await apiService.fetch(`/quizzes/templates/${quiz.templateId._id}/analytics`);
+            const analytics = response.data || response;
+            if (analyticsElement) analyticsElement.textContent = `${analytics.classAveragePercentage ?? 0}%`;
+        } catch (error) {
+            if (analyticsElement) analyticsElement.textContent = '—';
         }
     },
 
@@ -1510,10 +1517,8 @@ const uiRenderer = {
                     console.warn(`Unknown modal type: ${type}`);
             }
 
-            // Add event listeners for all "close" buttons within the new modal
-            modalElement.querySelectorAll(`[data-action="${QUIZ_ACTIONS.CLOSE_MODAL}"]`).forEach(btn => {
-                btn.addEventListener('click', () => this.closeModal());
-            });
+            // "Close" buttons are handled by the global click handler (data-action="close-modal").
+            // Adding a second listener here closed two modals at once.
             
             elements.modalBackdrop.style.display = 'flex';
         } catch (error) {
@@ -1578,12 +1583,22 @@ const uiRenderer = {
                 modalElement.querySelector('#quiz-description').value = data.description || '';
                 modalElement.querySelector('#quiz-start-time').value = utils.formatDateTimeLocal(new Date(data.startTime || now));
                 modalElement.querySelector('#quiz-end-time').value = utils.formatDateTimeLocal(new Date(data.endTime || oneHourLater));
-                modalElement.querySelector('#quiz-time-limit').value = data.timeLimit || 60;
+                modalElement.querySelector('#quiz-time-limit').value = data.timeLimit || '';
                 
                 if (isEditing) { 
-                    modalElement.querySelector('#quiz-group').value = data.group?._id || data.groupId || data.courseId?.[0] || '';
-                } else {
-                     modalElement.querySelector('#quiz-group').value = ''; 
+                    const firstCourse = Array.isArray(data.courseId) ? data.courseId[0] : data.courseId;
+                    const groupId = data.group?._id || data.groupId || firstCourse?._id || firstCourse || '';
+                    const groupSelectEl = modalElement.querySelector('#quiz-group');
+                    // Make sure the quiz's current group is selectable even if it isn't in the list
+                    if (groupId && groupSelectEl && !Array.from(groupSelectEl.options).some(o => o.value === String(groupId))) {
+                        const opt = document.createElement('option');
+                        opt.value = groupId;
+                        opt.textContent = firstCourse?.name || 'Current group';
+                        groupSelectEl.appendChild(opt);
+                    }
+                    groupSelectEl.value = groupId;
+                } else if (state.selectedGroupId) {
+                     modalElement.querySelector('#quiz-group').value = state.selectedGroupId;
                 }
                 
                 // Safely prefill advanced settings if they exist
@@ -1591,10 +1606,18 @@ const uiRenderer = {
                 if(modalElement.querySelector('#allow-retakes')) modalElement.querySelector('#allow-retakes').checked = data.allowRetakes || false;
                 if(modalElement.querySelector('#retake-policy')) modalElement.querySelector('#retake-policy').value = data.retakePolicy || 'highest';
                 
-                this.renderQuestions(data.questions, modalElement);
+                // Questions copied from another quiz become new questions
+                if (isEditing) {
+                    this.renderQuestions(data.questions, modalElement);
+                } else {
+                    modalElement.querySelector('#questions-container').innerHTML = '';
+                    this.appendQuestions(data.questions || [], modalElement, false);
+                    if (!modalElement.querySelector('.question-item')) this.addNewQuestion(modalElement);
+                }
             } else {
                 this.addNewQuestion(modalElement);
             }
+            state.activeQuizForm = modalElement;
 
             modalElement.addEventListener('input', utils.debounce((e) => {
                 if (e.target.matches('.question-text, .option-text, .question-solution')) {
@@ -1602,12 +1625,7 @@ const uiRenderer = {
                 }
             }, 300));
 
-            const addFromBankBtn = modalElement.querySelector('#add-from-quiz-bank-btn');
-            if (addFromBankBtn) {
-                addFromBankBtn.addEventListener('click', () => {
-                    eventHandlers.handleAddFromQuizBank();
-                });
-            }
+            // "Add from bank" is handled by the global click handler (data-action).
 
             const form = modalElement.querySelector('form');
             if (form) {
@@ -1767,7 +1785,13 @@ const uiRenderer = {
             const questionItem = container.closest('.question-item');
             if (!questionItem) return;
             
-            const questionIndex = questionItem.dataset.questionIndex;
+            // Each question gets its own permanent radio-group name. Using the
+            // question's position caused correct answers to be lost when
+            // questions were reordered or deleted.
+            if (!questionItem.dataset.radioGroup) {
+                questionItem.dataset.radioGroup = utils.generateTempId();
+            }
+            const radioGroup = questionItem.dataset.radioGroup;
             const optionItems = container.querySelectorAll('.option-item');
             
             optionItems.forEach((item, index) => {
@@ -1775,65 +1799,106 @@ const uiRenderer = {
                 const radio = item.querySelector('.correct-option-radio');
                 
                 if (letter) letter.textContent = String.fromCharCode(65 + index);
-                if (radio) radio.name = `correct-option-${questionIndex}`;
+                if (radio) radio.name = `correct-option-${radioGroup}`;
             });
         } catch (error) {
             console.error('Error relettering options:', error);
         }
     },
 
-    // Render questions in the form
+    // Render questions in the form (replaces whatever is there)
     renderQuestions(questions, modalElement) {
         try {
             const questionsContainer = modalElement.querySelector('#questions-container');
             if (!questionsContainer) return;
-            
+
             questionsContainer.innerHTML = '';
-            
+
             if (questions && questions.length > 0) {
-                questions.forEach((question, index) => {
-                    this.addNewQuestion(modalElement);
-                    const questionElement = questionsContainer.children[index];
-                    
-                    if (questionElement) {
-                        questionElement.querySelector('.question-text').value = question.text || '';
-                        questionElement.querySelector('.question-points').value = question.points || 1;
-                        questionElement.querySelector('.question-solution').value = question.solution || '';
-
-                        // Handle image
-                        if (question.imageUrl) {
-                            const preview = questionElement.querySelector('.question-image-preview');
-                            const img = preview.querySelector('img');
-                            img.src = question.imageUrl;
-                            preview.style.display = 'block';
-                        }
-
-                        // Handle options
-                        const optionsContainer = questionElement.querySelector('.options-container');
-                        if (optionsContainer && question.options) {
-                            optionsContainer.innerHTML = '';
-
-                            question.options.forEach((option, optIndex) => {
-                                const optionTemplate = document.getElementById('template-option-item');
-                                const optionClone = optionTemplate.content.cloneNode(true);
-                                optionClone.querySelector('.option-text').value = option.text || '';
-                                
-                                if (option.isCorrect) {
-                                    optionClone.querySelector('.correct-option-radio').checked = true;
-                                }
-                                
-                                optionsContainer.appendChild(optionClone);
-                            });
-
-                            this.reletterOptions(optionsContainer);
-                        }
-                    }
-                });
+                this.appendQuestions(questions, modalElement, true);
             } else {
                 this.addNewQuestion(modalElement);
             }
         } catch (error) {
             console.error('Error rendering questions:', error);
+        }
+    },
+
+    // Append questions to the form. keepIds=true when editing the quiz's own
+    // questions; false when copying questions from another quiz (they become new).
+    appendQuestions(questions, modalElement, keepIds = false) {
+        const questionsContainer = modalElement.querySelector('#questions-container');
+        if (!questionsContainer || !Array.isArray(questions)) return;
+
+        questions.forEach(question => {
+            if (!question || typeof question !== 'object') return;
+            this.addNewQuestion(modalElement);
+            const questionElement = questionsContainer.lastElementChild;
+            if (!questionElement) return;
+
+            if (keepIds && question._id) {
+                questionElement.dataset.questionId = question._id;
+            }
+            questionElement.querySelector('.question-text').value = question.text || '';
+            questionElement.querySelector('.question-points').value = (question.points ?? 1);
+            questionElement.querySelector('.question-solution').value = question.solution || '';
+
+            if (question.imageUrl) {
+                const preview = questionElement.querySelector('.question-image-preview');
+                const img = preview.querySelector('img');
+                img.src = question.imageUrl;
+                img.dataset.publicId = question.imagePublicId || '';
+                preview.style.display = 'block';
+            }
+
+            const optionsContainer = questionElement.querySelector('.options-container');
+            if (optionsContainer && Array.isArray(question.options) && question.options.length > 0) {
+                optionsContainer.innerHTML = '';
+                const optionTemplate = document.getElementById('template-option-item');
+                question.options.forEach(option => {
+                    const optionClone = optionTemplate.content.cloneNode(true);
+                    optionClone.querySelector('.option-text').value = option.text || '';
+                    if (option.isCorrect) {
+                        optionClone.querySelector('.correct-option-radio').checked = true;
+                    }
+                    optionsContainer.appendChild(optionClone);
+                });
+                this.reletterOptions(optionsContainer);
+            }
+        });
+
+        this.renumberQuestions(questionsContainer);
+    },
+
+    // Modal that lists saved quizzes so their questions can be reused
+    async setupQuestionBankModal(modalElement) {
+        const list = modalElement.querySelector('.quiz-bank-list');
+        try {
+            const bank = await apiService.fetchQuizBank();
+            state.quizBank = Array.isArray(bank) ? bank : [];
+            if (!list) return;
+
+            if (state.quizBank.length === 0) {
+                list.innerHTML = `<div class="empty-state"><p>No saved quizzes yet.</p></div>`;
+                return;
+            }
+
+            list.innerHTML = state.quizBank.map(q => `
+                <div class="quiz-item" style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px; border-bottom:1px solid var(--border-color);">
+                    <div>
+                        <strong>${utils.escapeHTML(q.title || 'Untitled')}</strong>
+                        <div style="font-size:0.85em; opacity:0.8;">
+                            ${(q.questions || []).length} questions · ${q.points || 0} points${Array.isArray(q.courseId) && q.courseId.length ? ' · ' + q.courseId.filter(Boolean).map(c => utils.escapeHTML(c.name || '')).join(', ') : ''}
+                        </div>
+                    </div>
+                    <button type="button" class="btn btn-primary" data-action="${QUIZ_ACTIONS.SELECT_QUIZ_FROM_BANK}" data-quiz-id="${q._id}">
+                        <i class="fas fa-plus"></i> Add questions
+                    </button>
+                </div>
+            `).join('');
+        } catch (error) {
+            console.error('Failed to load quiz bank:', error);
+            if (list) list.innerHTML = `<div class="error-message"><p>Failed to load saved quizzes.</p></div>`;
         }
     },
 
@@ -1871,6 +1936,23 @@ const uiRenderer = {
             clone.querySelector('.score-percentage').textContent = `${percentage}%`;
             clone.querySelector('.score-circle')?.style.setProperty('--percentage', `${percentage}%`);
             
+            // Show "Retake" right after finishing, when the quiz allows it.
+            // Teachers/Admins (preview mode) can always restart their preview.
+            const retakeBtn = clone.querySelector('#retake-quiz-btn');
+            if (retakeBtn) {
+                const isStaff = [ROLES.TEACHER, ROLES.ADMIN].includes(state.currentUser?.role);
+                const ownerId = String(results.student?._id || results.student || '');
+                const isOwner = ownerId === String(state.currentUser?._id);
+                if (isOwner && isStaff) {
+                    retakeBtn.dataset.action = 'preview-quiz';
+                    retakeBtn.dataset.templateId = quizTemplate._id;
+                    retakeBtn.style.display = '';
+                } else if (isOwner && quizTemplate.allowRetakes && results.studentQuiz) {
+                    retakeBtn.dataset.quizId = results.studentQuiz._id || results.studentQuiz;
+                    retakeBtn.style.display = '';
+                }
+            }
+
             const reviewContainer = clone.querySelector('.questions-review');
             if (reviewContainer && quizTemplate.questions) {
                 quizTemplate.questions.forEach((question, index) => {
@@ -2102,8 +2184,13 @@ const eventHandlers = {
 
     async handleEditQuiz(quizId) {
         try {
-            const quiz = await apiService.fetchQuizById(quizId);
-            uiRenderer.openModal('create-edit-quiz', quiz.data);
+            // Always load the quiz *template* (with its questions), never a single
+            // student's copy. The Edit button passes the template ID.
+            const templateId = state.detailedQuiz?.templateId?._id && state.detailedQuiz._id === quizId
+                ? state.detailedQuiz.templateId._id
+                : quizId;
+            const response = await apiService.fetch(`/quizzes/templates/detail/${templateId}`);
+            uiRenderer.openModal('create-edit-quiz', response.data);
         } catch (error) {
             console.error('Failed to fetch quiz for editing:', error);
             uiRenderer.showNotification('Failed to load quiz for editing', 'error');
@@ -2127,7 +2214,11 @@ const eventHandlers = {
 
     async handleDuplicateQuiz(templateId) {
         try {
-            const targetGroupId = state.selectedGroupId || state.detailedQuiz?.courseId?.[0] || state.detailedQuiz?.groupId;
+            const templateCourse = state.detailedQuiz?.templateId?.courseId?.[0];
+            const targetGroupId = state.selectedGroupId
+                || state.detailedQuiz?.courseId?._id || (typeof state.detailedQuiz?.courseId === 'string' ? state.detailedQuiz.courseId : null)
+                || templateCourse?._id || templateCourse
+                || state.detailedQuiz?.groupId;
             
             if (!targetGroupId) {
                 return uiRenderer.showNotification('Please select a target group from the dropdown first.', 'error');
@@ -2188,8 +2279,8 @@ const eventHandlers = {
             setTimeout(() => {
                 uiRenderer.openModal('quiz-taking');
                 
-                const timeLimit = state.detailedQuiz.templateId?.timeLimit;
-                const deadline = state.detailedQuiz.dueDate;
+                const timeLimit = state.detailedQuiz?.templateId?.timeLimit;
+                const deadline = state.detailedQuiz?.dueDate;
                 
                 if (timeLimit && Number(timeLimit) > 0) {
                     this.startQuizTimers(Number(timeLimit), deadline);
@@ -2375,8 +2466,21 @@ const eventHandlers = {
             
             uiRenderer.closeModal();
             state.currentView = 'detail';
-            uiRenderer.renderQuizResults(results);
+
+            // Refresh the quiz we just finished, then the list, and only then draw the
+            // results. (Previously the list refresh re-drew the old "Start" screen on
+            // top of the results.)
+            try {
+                const studentQuizId = attempt.studentQuiz?._id || attempt.studentQuiz;
+                if (studentQuizId) {
+                    const fresh = await apiService.fetchQuizById(studentQuizId);
+                    if (fresh && fresh.data) state.detailedQuiz = fresh.data;
+                }
+            } catch (refreshError) {
+                console.warn('Could not refresh quiz after submit:', refreshError);
+            }
             await this.loadQuizzes();
+            uiRenderer.renderQuizResults(results);
         } catch (error) {
             console.error('Failed to finish quiz:', error);
             uiRenderer.showNotification(error.data?.message || 'Failed to submit quiz', 'error');
@@ -2569,6 +2673,8 @@ const eventHandlers = {
                 const imagePublicId = imagePreview.style.display !== 'none' ? img.dataset.publicId : null;
                 
                 questions.push({
+                    // Existing questions keep their ID so edits update them in place
+                    ...(questionElement.dataset.questionId ? { _id: questionElement.dataset.questionId } : {}),
                     text: questionElement.querySelector('.question-text').value,
                     options: options,
                     points: parseInt(questionElement.querySelector('.question-points').value) || 1,
@@ -2644,6 +2750,7 @@ const eventHandlers = {
             await apiService.updateQuiz(quizId, quizData);
             uiRenderer.showNotification('Quiz updated successfully');
             uiRenderer.closeModal();
+            if (state.currentView === 'detail') this.handleBackToList();
             await this.loadQuizzes();
         } catch (error) {
             console.error('Failed to update quiz:', error);
@@ -2709,6 +2816,9 @@ const eventHandlers = {
             // Generates a mock StudentQuiz session so the Teacher can take it
             const response = await apiService.fetch(`/quizzes/templates/${templateId}/preview`, { method: 'POST' });
             const mockStudentQuiz = response.data;
+            // Load the preview copy with its questions so the quiz screen has everything it needs
+            const full = await apiService.fetchQuizById(mockStudentQuiz._id);
+            if (full && full.data) state.detailedQuiz = full.data;
             await this.handleRealStartQuiz(mockStudentQuiz._id, null);
         } catch (error) {
             console.error('Preview error:', error);
@@ -2823,35 +2933,41 @@ const eventHandlers = {
 
     handleAddFromQuizBank() {
         try {
-            uiRenderer.openModal('question-bank', null, true);
+            uiRenderer.openModal('quiz-bank', null, true);
         } catch (error) {
             console.error('Error handling add from quiz bank:', error);
         }
     },
 
-    handleSelectQuizFromBank(quizId) {
+    // Copy all questions of a saved quiz into the quiz form that is open
+    async handleSelectQuizFromBank(quizId) {
         try {
-            if (!state.quizBank) {
-                uiRenderer.showNotification('Quiz bank data is not loaded.', 'error');
+            const form = state.activeQuizForm && document.body.contains(state.activeQuizForm) ? state.activeQuizForm : null;
+            if (!form) {
+                uiRenderer.showNotification('Open the quiz form first.', 'error');
                 return;
             }
-            
-            const selectedQuiz = state.quizBank.find(q => q._id === quizId);
-            if (selectedQuiz) {
-                const clonedData = JSON.parse(JSON.stringify(selectedQuiz));
-                delete clonedData._id; 
-                delete clonedData.templateId;
-                delete clonedData.courseId; 
-                
-                clonedData.title = (clonedData.title || '') + ' (Copy)';
-                
-                uiRenderer.closeModal(); 
-                uiRenderer.openModal('create-edit-quiz', clonedData); 
-            } else {
-                uiRenderer.showNotification('Selected quiz could not be found.', 'error');
+            const response = await apiService.fetch(`/quizzes/templates/detail/${quizId}`);
+            const source = response.data || response;
+            const questions = (source.questions || []).filter(q => q && typeof q === 'object');
+            if (questions.length === 0) {
+                uiRenderer.showNotification('That quiz has no questions to copy.', 'error');
+                return;
             }
+
+            // If the form only has a single blank question, replace it.
+            const items = form.querySelectorAll('.question-item');
+            if (items.length === 1 && !items[0].querySelector('.question-text').value.trim() && !items[0].dataset.questionId) {
+                items[0].remove();
+            }
+
+            uiRenderer.appendQuestions(questions, form, false);
+            uiRenderer.closeModal(); // close the bank, keep the quiz form open
+            utils.renderMath(form);
+            uiRenderer.showNotification(`Added ${questions.length} question(s) from "${source.title}"`);
         } catch (error) {
             console.error('Error handling select quiz from bank:', error);
+            uiRenderer.showNotification('Failed to add questions from the bank', 'error');
         }
     }
 };

@@ -195,6 +195,84 @@ router.post('/', protect, admin, asyncHandler(async (req, res) => {
   });
 }));
 
+// @route   GET /api/users/:id
+// @desc    Get a single user (Admin)
+router.get('/:id', protect, admin, asyncHandler(async (req, res, next) => {
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    return next(new ErrorResponse('Invalid user ID', 400));
+  }
+  const user = await User.findById(req.params.id)
+    .select('-password -refreshToken -resetPasswordToken -resetPasswordExpire')
+    .populate('groups')
+    .lean();
+  if (!user) return res.status(404).json({ message: 'User not found' });
+  res.json(user);
+}));
+
+// @route   PUT /api/users/:id
+// @desc    Update any user's information (Admin)
+router.put('/:id', protect, admin, asyncHandler(async (req, res, next) => {
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    return next(new ErrorResponse('Invalid user ID', 400));
+  }
+
+  const user = await User.findById(req.params.id);
+  if (!user) return res.status(404).json({ message: 'User not found' });
+
+  const { firstName, lastName, email, role, password, aboutMe, photoUrl, mobileNumber, socials, isActive } = req.body;
+  const isSelf = req.user._id.toString() === user._id.toString();
+
+  if (email !== undefined && email.trim()) {
+    const normalizedEmail = email.trim().toLowerCase();
+    if (normalizedEmail !== user.email) {
+      const taken = await User.findOne({ email: normalizedEmail, _id: { $ne: user._id } });
+      if (taken) return res.status(400).json({ message: 'Another user already uses this email' });
+      user.email = normalizedEmail;
+    }
+  }
+
+  if (firstName !== undefined && firstName.trim()) user.firstName = firstName.trim();
+  if (lastName !== undefined && lastName.trim()) user.lastName = lastName.trim();
+
+  if (role !== undefined && role) {
+    if (!['Student', 'Teacher', 'Admin'].includes(role)) {
+      return res.status(400).json({ message: 'Invalid role' });
+    }
+    if (isSelf && role !== 'Admin') {
+      return res.status(400).json({ message: 'You cannot remove your own admin role' });
+    }
+    user.role = role;
+  }
+
+  if (aboutMe !== undefined) user.aboutMe = aboutMe;
+  if (photoUrl !== undefined) user.photoUrl = photoUrl;
+  if (mobileNumber !== undefined) user.mobileNumber = mobileNumber;
+  if (socials && typeof socials === 'object') user.socials = socials;
+  if (isActive !== undefined && !isSelf) user.isActive = isActive === true || isActive === 'true';
+
+  // Only change the password when a new one is provided. The model's
+  // pre-save hook hashes it.
+  if (password) {
+    if (String(password).length < 8) {
+      return res.status(400).json({ message: 'Password must be at least 8 characters' });
+    }
+    user.password = password;
+  }
+
+  const updatedUser = await user.save();
+  res.json({
+    _id: updatedUser._id,
+    firstName: updatedUser.firstName,
+    lastName: updatedUser.lastName,
+    email: updatedUser.email,
+    role: updatedUser.role,
+    photoUrl: updatedUser.photoUrl,
+    aboutMe: updatedUser.aboutMe,
+    mobileNumber: updatedUser.mobileNumber,
+    isActive: updatedUser.isActive
+  });
+}));
+
 // @route   DELETE /api/users/:id
 // @desc    Delete user (Admin)
 router.delete('/:id', protect, admin, asyncHandler(async (req, res) => {
