@@ -725,6 +725,13 @@ document.addEventListener('DOMContentLoaded', () => {
       try {
         const data = Object.fromEntries(new FormData(elements.userForm).entries());
         if (!data.password) delete data.password;
+        // The "about me" / photo fields are only shown for teachers and admins.
+        // Don't send their (hidden, empty) values for students, so an existing
+        // photo or bio is never wiped by accident.
+        if (!['Teacher', 'Admin'].includes(data.role)) {
+          delete data.aboutMe;
+          delete data.photoUrl;
+        }
 
         const endpoint = state.editingId ? `/users/${state.editingId}` : '/users';
         const method = state.editingId ? 'PUT' : 'POST';
